@@ -69,6 +69,17 @@ class SchedFIFO(SchedBase):
     def __len__(self):
         return self._actual_len
 
+    def peek(self):
+        '''
+        Return the task at the front of the queue without waking it.
+        Cancelled entries are skipped.
+        '''
+        for item in self._queue:
+            task = item[0]
+            if task is not None:
+                return task
+        return None
+
     def _kernel_suspend(self, task):
         # The task is placed inside a 1-item list.  If cancelled, the
         # task is replaced by None, but the list remains on the queue

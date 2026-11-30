@@ -120,6 +120,7 @@ class Task(object):
         self.allow_cancel = True      # Can cancellation exceptions be delivered?
         self.taskgroup = None         # Containing task group (if any)
         self.joined = False           # Set if the task has actually been joined or result collected
+        self._owned_locks = set()      # Synchronization primitives held by this task
 
         # Final result of coroutine execution (use properties to access)
         self._final_result = None     # Final result of execution
@@ -153,8 +154,10 @@ class Task(object):
 
     def __del__(self):
         self.coro.close()
-        if not self.joined and not self.cancelled and not self.daemon:
-            if not self.daemon and not self.exception:
+        if self.terminated and not self.joined and not self.cancelled and not self.daemon:
+            if self._final_exc:
+                log.error('%r never joined', self, exc_info=self._final_exc)
+            else:
                 log.warning('%r never joined', self)
         assert not self._last_io
 
@@ -170,6 +173,9 @@ class Task(object):
         try:
             return await coro
         finally:
+            while self._owned_locks:
+                lock = self._owned_locks.pop()
+                await lock._release_owner(self)
             if self.taskgroup:
                 self.joined = True
                 await self.taskgroup._task_done(self)
@@ -237,6 +243,8 @@ class Task(object):
         return until the task actually terminates.
         '''
         if self.terminated:
+            if self.exception and not self.cancelled:
+                return
             self.joined = True
             return
         await _cancel_task(self, exc=exc)

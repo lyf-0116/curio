@@ -31,6 +31,7 @@ class Event(object):
 
     def __init__(self):
         self._set = False
+        self._generation = 0
         self._waiting = SchedBarrier()
 
     def __repr__(self):
@@ -45,12 +46,13 @@ class Event(object):
         self._set = False
 
     async def wait(self):
-        if self._set:
-            return
-        await self._waiting.suspend('EVENT_WAIT')
+        generation = self._generation
+        while not self._set and generation == self._generation:
+            await self._waiting.suspend('EVENT_WAIT')
 
     async def set(self):
         self._set = True
+        self._generation += 1
         await self._waiting.wake()
 
 class UniversalEvent(object):
@@ -160,6 +162,7 @@ class Lock(_LockBase):
 
     def __init__(self):
         self._acquired = False
+        self._owner = None
         self._waiting = SchedFIFO()
 
     def __repr__(self):
@@ -168,16 +171,30 @@ class Lock(_LockBase):
         return f'<{res[1:-1]} [{extra},waiters:{len(self._waiting)}]>'
 
     async def acquire(self):
+        me = await current_task()
         if self._acquired:
             await self._waiting.suspend('LOCK_ACQUIRE')
         self._acquired = True
+        self._owner = me
+        me._owned_locks.add(self)
         return True
 
     async def release(self):
         assert self._acquired, 'Lock not acquired'
+        await self._release_owner(self._owner)
+
+    async def _release_owner(self, owner):
+        if self._owner is not owner:
+            return
+        if owner is not None:
+            owner._owned_locks.discard(self)
         if self._waiting:
+            self._owner = self._waiting.peek()
+            if self._owner is not None:
+                self._owner._owned_locks.add(self)
             await self._waiting.wake()
         else:
+            self._owner = None
             self._acquired = False
 
     def locked(self):
@@ -201,7 +218,9 @@ class RLock(_LockBase):
 
         if self._owner is not me:
             await self._lock.acquire()
+            me._owned_locks.discard(self._lock)
             self._owner = me
+            me._owned_locks.add(self)
 
         self._count += 1
         return True
@@ -213,8 +232,15 @@ class RLock(_LockBase):
             raise RuntimeError('RLock can only be released by the owner')
         self._count -= 1
         if self._count == 0:
+            self._owner._owned_locks.discard(self)
             await self._lock.release()
             self._owner = None
+
+    async def _release_owner(self, task):
+        if self._owner is task:
+            self._count = 0
+            self._owner = None
+            await self._lock.release()
 
     def locked(self):
         return self._count > 0
@@ -236,17 +262,15 @@ class Semaphore(_LockBase):
         return self._value
 
     async def acquire(self):
-        if self._value <= 0:
+        while self._value <= 0:
             await self._waiting.suspend('SEMA_ACQUIRE')
-        else:
-            self._value -= 1
+        self._value -= 1
         return True
 
     async def release(self):
+        self._value += 1
         if self._waiting:
             await self._waiting.wake()
-        else:
-            self._value += 1
 
     def locked(self):
         return self._value == 0

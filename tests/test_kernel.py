@@ -870,13 +870,43 @@ def test_custom_cancel(kernel):
 def test_timeout_badness(kernel):
     import time
     async def main():
-        async with timeout_after(0.1):
-            time.sleep(0.2)   # Timeout will take too long. Should issue a warning.
+        # A body that blocks without a trap still has its overrun observed
+        # when the block exits.  The outer-most expired block raises instead
+        # of silently swallowing the timeout.
+        with pytest.raises(TaskTimeout):
+            async with timeout_after(0.1) as ctx:
+                time.sleep(0.2)
+        assert ctx.expired
 
-        # Execution should make it here.  There were no blocking operations to cancel.
-        # It makes no sense to issue a cancellation on the next operation because we're
-        # Likely out of the timeout block
-        assert True
+        # ignore_after turns the same overrun into a result instead.
+        async with ignore_after(0.1, timeout_result='timed-out') as ctx:
+            time.sleep(0.2)
+        assert ctx.expired
+        assert ctx.result == 'timed-out'
+
+    kernel.run(main)
+
+def test_timeout_badness_nested(kernel):
+    import time
+    async def main():
+        # Only the inner block expires; it handles the timeout itself and the
+        # outer block stays in effect without raising.
+        async with timeout_after(1.0) as outer:
+            with pytest.raises(TaskTimeout):
+                async with timeout_after(0.1) as inner:
+                    time.sleep(0.2)
+            assert inner.expired
+        assert not outer.expired
+
+        # Both blocks overrun: the inner block sees a cancellation and only
+        # the outer-most expired block raises a TaskTimeout.
+        with pytest.raises(TaskTimeout):
+            async with timeout_after(0.15) as outer:
+                with pytest.raises(TimeoutCancellationError):
+                    async with timeout_after(0.1) as inner:
+                        time.sleep(0.2)
+        assert outer.expired
+        assert not inner.expired
 
     kernel.run(main)
 

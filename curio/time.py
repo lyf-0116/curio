@@ -8,8 +8,13 @@ __all__ = [
 
 # -- Standard library
 
-import logging
-log = logging.getLogger(__name__)
+import itertools
+
+# Monotonic source of timeout-layer identifiers.  Layer ids must never be
+# reused: the kernel's time queue keeps events that can't always be cancelled
+# immediately, and a reused id (e.g. id() of a garbage-collected object) would
+# make a stale event match a freshly entered timeout layer.
+_layer_counter = itertools.count(1)
 
 # --- Curio
 
@@ -49,6 +54,7 @@ class _TimeoutAfter(object):
         self._timeout_result = timeout_result
         self.expired = False
         self.result = True
+        self._layer_id = next(_layer_counter)
 
     async def __aenter__(self):
         task = await current_task()
@@ -57,11 +63,31 @@ class _TimeoutAfter(object):
             self._clock += await _clock()
         self._deadlines = task._deadlines
         self._deadlines.append(self._clock)
-        self._prior = await _set_timeout(self._clock)
+        if self._clock is None:
+            # A None timeout leaves any outer timeout in effect
+            self._prior = await _set_timeout(None)
+        else:
+            self._prior = await _set_timeout(self._clock, self._layer_id)
         return self
 
     async def __aexit__(self, ty, val, tb):
         current_clock = await _unset_timeout(self._prior)
+
+        # If a timeout elapsed while the body ran without a suspension point
+        # (e.g. a blocking call performed in a thread), no exception was ever
+        # in flight; the kernel records the overrun out-of-band instead. Turn
+        # it into the same outcome as a delivered timeout rather than
+        # swallowing it.
+        task = await current_task()
+        expired_layer = task._timeout_expired
+        synthetic_timeout = (ty is None and expired_layer is not None
+                             and expired_layer[0] == self._layer_id)
+        if synthetic_timeout:
+            ty, val, tb = TaskTimeout, expired_layer[1], None
+        if synthetic_timeout:
+            # Consumed by this layer; an overrun recorded for a different
+            # (outer) layer is left in place for that layer's __aexit__.
+            task._timeout_expired = None
 
         # Discussion.  If a timeout has occurred, it will either
         # present itself here as a TaskTimeout or TimeoutCancellationError
@@ -108,20 +134,13 @@ class _TimeoutAfter(object):
                     if self._ignore:
                         return True
                     else:
-                        if ty is TimeoutCancellationError:
+                        if ty is not TaskTimeout or synthetic_timeout:
+                            # A synthetic timeout was never actually raised in
+                            # the body, so returning False would not propagate
+                            # it; raise it explicitly here.
                             raise TaskTimeout(val.args[0]).with_traceback(tb) from None
                         else:
                             return False
-            elif ty is None:
-                if current_clock > self._deadlines[-1]:
-                    # Further discussion.  In the presence of threads and blocking
-                    # operations, it's possible that a timeout has expired, but
-                    # there was simply no opportunity to catch it because there was
-                    # no suspension point.
-                    badness = current_clock - self._deadlines[-1]
-                    log.warning('%r. Operation completed successfully, '
-                                'but it took longer than an enclosing timeout. Badness delta=%r.',
-                                await current_task(), badness)
 
         finally:
             self._deadlines.pop()
@@ -135,8 +154,13 @@ class _TimeoutAfter(object):
 async def _timeout_after_func(clock, coro, args,
                               ignore=False, timeout_result=None):
     coro = meta.instantiate_coroutine(coro, *args)
-    async with _TimeoutAfter(clock, ignore=ignore, timeout_result=timeout_result):
-        return await coro
+    ctx = _TimeoutAfter(clock, ignore=ignore, timeout_result=timeout_result)
+    async with ctx:
+        result = await coro
+    # An ignored, expired block suppresses the timeout and returns the
+    # configured timeout_result (None by default) instead of the coroutine's
+    # result.  On success the coroutine's own result is returned unchanged.
+    return ctx.result if ctx.expired else result
 
 def timeout_after(seconds, coro=None, *args):
     '''

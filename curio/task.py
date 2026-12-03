@@ -113,6 +113,26 @@ class Task(object):
         self.future = None            # Pending Future (if any)
         self.sleep = None             # Pending sleep (if any)
         self.timeout = None           # Pending timeout (if any)
+        # Stack of active timeout layers.  Each entry is a
+        # (layer_id, absolute_deadline) pair.  The kernel uses the
+        # earliest deadline in the stack as the task's effective timeout.
+        self._timeout_stack = []
+        # Layer ids whose timeout event is currently scheduled in the
+        # kernel's time queue.  Used to avoid scheduling duplicate events.
+        self._timeout_armed = set()
+        # Layer ids that have scheduled at least one timeout event during
+        # their lifetime.  A layer that never armed an event ran in a section
+        # with no suspension point; its overrun is synthesized on exit.
+        self._timeout_ever_armed = set()
+        # Layers whose deadline has elapsed and whose timeout has already
+        # been delivered once.  They are not implicitly rearmed on each
+        # suspension; only an explicit rearm in trap_unset_timeout (when an
+        # inner timeout layer exits) can schedule another event for them.
+        self._timeout_expired_layers = set()
+        # Set by the kernel when a timeout layer exits with an unobserved
+        # overrun (no suspension point occurred while the deadline elapsed).
+        # The timeout context manager consumes this in __aexit__.
+        self._timeout_expired = None
         self.joining = SchedBarrier() # Set of tasks waiting to join with this one
         self.cancelled = None         # Has the task been cancelled?
         self.terminated = False       # Has the task actually Terminated?

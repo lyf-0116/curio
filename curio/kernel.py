@@ -295,6 +295,12 @@ class Kernel(object):
         # Suspend the current task
         def suspend_task(state, cancel_func):
             nonlocal current
+            # Make sure every active timeout layer still has a scheduled
+            # event.  A timeout event is consumed once when it expires; if
+            # the task catches the resulting cancellation and keeps running
+            # inside an outer timeout layer, that layer must be rearmed so a
+            # later blocking operation can be interrupted again.
+            arm_timeout_layers(current)
             current.state = state
             current.cancel_func = cancel_func
 
@@ -330,16 +336,55 @@ class Kernel(object):
                 current._trap_result = current.cancel_pending
                 current.cancel_pending = None
                 return True
-            else:
-                return False
+            # Surface a timeout for a layer whose body blocked without ever
+            # yielding to the kernel, so no event could be scheduled or
+            # delivered (the no-trap blind spot).  Layers that armed an event
+            # get their timeout through the normal event-loop path (and are
+            # rearmed in trap_unset_timeout when an inner layer exits), so
+            # they are never synthesized here.
+            if current.allow_cancel and current._timeout_stack:
+                now = time_monotonic()
+                due = any(deadline <= now
+                          and layer_id not in current._timeout_ever_armed
+                          for layer_id, deadline in current._timeout_stack)
+                if due:
+                    current._trap_result = TaskTimeout(now)
+                    return True
+            return False
 
         # Set a timeout or sleep event on the current task
-        def set_timeout(clock, sleep_type='timeout'):
+        def set_timeout(clock, sleep_type='timeout', layer_id=None):
+            if layer_id is not None:
+                sleep_type = (sleep_type, layer_id)
             if clock is None:
-                sleepq.cancel((current.id, sleep_type), getattr(current, sleep_type))
+                if layer_id is None:
+                    sleepq.cancel((current.id, sleep_type), getattr(current, sleep_type))
+                else:
+                    # Time queue entries for timeout layers are matched by
+                    # their (task, ('timeout', layer_id)) key alone on expiry.
+                    sleepq.cancel((current.id, sleep_type), None)
+                    current._timeout_armed.discard(layer_id)
             else:
                 sleepq.push((current.id, sleep_type), clock)
-            setattr(current, sleep_type, clock)
+                if layer_id is not None:
+                    current._timeout_armed.add(layer_id)
+                    current._timeout_ever_armed.add(layer_id)
+            if layer_id is None:
+                setattr(current, sleep_type, clock)
+
+        # Ensure every active timeout layer has a live event in the time queue
+        def arm_timeout_layers(task):
+            now = time_monotonic()
+            for layer_id, deadline in task._timeout_stack:
+                if layer_id in task._timeout_expired_layers:
+                    # Already delivered once.  Such a layer is rearmed only
+                    # explicitly in trap_unset_timeout when an inner timeout
+                    # layer exits, never implicitly on every suspension.
+                    continue
+                if layer_id not in task._timeout_armed and deadline > now:
+                    sleepq.push((task.id, ('timeout', layer_id)), deadline)
+                    task._timeout_armed.add(layer_id)
+                    task._timeout_ever_armed.add(layer_id)
 
         # ------------------------------------------------------------
         # I/O Support functions
@@ -481,6 +526,10 @@ class Kernel(object):
             # If a task is being cancelled, the delivery of a timeout is
             # somewhat immaterial--the task is already being cancelled.
             task.timeout = None
+            task._timeout_stack.clear()
+            task._timeout_armed.clear()
+            task._timeout_ever_armed.clear()
+            task._timeout_expired_layers.clear()
 
             # Set the cancellation exception
             if isinstance(exc, BaseException):
@@ -544,44 +593,90 @@ class Kernel(object):
 
         # ----------------------------------------
         # Set a timeout to be delivered to the calling task
-        def trap_set_timeout(timeout):
+        def trap_set_timeout(timeout, layer_id=None):
             old_timeout = current.timeout
             if timeout is None:
                 # If no timeout period is given, leave the current timeout in effect
                 pass
             else:
-                set_timeout(timeout)
-                if old_timeout and current.timeout > old_timeout:
-                    current.timeout = old_timeout
-            current._trap_result = old_timeout
+                # Track the new timeout layer explicitly.  The effective
+                # timeout of a task is the earliest deadline across all of
+                # its active layers; nesting no longer clamps or overwrites
+                # the single timeout slot.
+                current._timeout_stack.append((layer_id, timeout))
+                set_timeout(timeout, layer_id=layer_id)
+                current.timeout = min(deadline
+                                      for layer, deadline in current._timeout_stack)
+            # Return the previously active timeout layer so it can be
+            # restored later by trap_unset_timeout()
+            current._trap_result = (layer_id, old_timeout)
 
         # ----------------------------------------
         # Clear a previously set timeout
         def trap_unset_timeout(previous):
-            # Here's an evil corner case.  Suppose the previous timeout in effect
-            # has already expired?  If so, then we need to arrange for a timeout
-            # to be generated.  However, this has to happen on the *next* blocking
-            # call, not on this trap.  That's because the "unset" timeout feature
-            # is usually done in the finalization stage of the previous timeout
-            # handling.  If we were to raise a TaskTimeout here, it would get mixed
-            # up with the prior timeout handling and all manner of head-explosion
-            # will occur.
+            now = time_monotonic()
+            if previous is None:
+                # No timeout was previously in effect
+                current._trap_result = now
+                return
+            layer_id, _old_timeout = previous
+            # Locate the layer being torn down.  It may already be gone if
+            # the task was cancelled (which clears the whole timeout stack).
+            layer_index = next((index
+                                for index, (layer, deadline)
+                                in enumerate(current._timeout_stack)
+                                if layer == layer_id), None)
+            if layer_index is None:
+                # No matching layer: either a timeout_after(None) block that
+                # registered nothing, or a cancelled task. Leave state alone.
+                current._trap_result = now
+                return
+            layer_deadline = current._timeout_stack[layer_index][1]
+            # Detect an overrun of this specific layer before tearing it down.
+            # This covers sections that block the task without a trap (e.g. a
+            # synchronous call in a thread): the kernel event loop never gets
+            # an opportunity to deliver the timeout.  Only this layer's own
+            # deadline is considered so nested layers stay independent.
+            overrun = layer_deadline <= now
+            current._timeout_stack.pop(layer_index)
+            set_timeout(None, layer_id=layer_id)
 
-            set_timeout(None)
-            current._trap_result = now = time_monotonic()
-            if previous and previous >= 0 and previous < now:
-                # Perhaps create a TaskTimeout pending exception here.
-                set_timeout(previous)
-            else:
-                set_timeout(previous)
-                current.timeout = previous
-                # But there's one other evil corner case.  It's possible that
-                # a timeout could be reset while a TaskTimeout exception
-                # is pending.  If that happens, it means that the task has
-                # left the timeout block.   We should probably take away the
-                # pending exception.
-                if isinstance(current.cancel_pending, TaskTimeout):
-                    current.cancel_pending = None
+            # The effective timeout is the earliest remaining layer deadline
+            current.timeout = (min(deadline
+                                   for layer, deadline in current._timeout_stack)
+                               if current._timeout_stack else None)
+
+            # Rearm every remaining layer whose event was consumed while this
+            # layer was active.  This mirrors the original single-slot kernel,
+            # where unsetting an inner timeout reactivated the outer deadline:
+            # a blocking operation that follows a caught inner timeout must
+            # still be interrupted by an enclosing timeout.  Layers that have
+            # already expired are scheduled with their past deadline so the
+            # event loop delivers their timeout on the next cycle.
+            for remaining_layer, remaining_deadline in current._timeout_stack:
+                if remaining_layer not in current._timeout_armed:
+                    sleepq.push((current.id, ('timeout', remaining_layer)),
+                                remaining_deadline)
+                    current._timeout_armed.add(remaining_layer)
+                    current._timeout_ever_armed.add(remaining_layer)
+                    # The layer is live again with a scheduled event, so it is
+                    # no longer in the one-shot expired state.
+                    current._timeout_expired_layers.discard(remaining_layer)
+
+            # A timeout may have elapsed while the task ran without a
+            # suspension point, so no TaskTimeout was ever delivered by the
+            # event loop and none is propagating or pending.  Detect the
+            # overrun here and record it out-of-band for the timeout context
+            # manager's __aexit__; the trap itself still returns the clock.
+            # A real delivered TaskTimeout (raised in the body or pending) is
+            # left to the normal exception path and never synthesized.
+            if overrun and not isinstance(current.cancel_pending, TaskTimeout):
+                current._timeout_expired = (layer_id, TaskTimeout(now))
+            elif not current._timeout_stack and isinstance(current.cancel_pending, TaskTimeout):
+                # Leaving the outermost block: a pending TaskTimeout that can
+                # no longer be attributed to a remaining layer is discarded.
+                current.cancel_pending = None
+            current._trap_result = now
 
         # ----------------------------------------
         # Return the running kernel
@@ -701,17 +796,28 @@ class Kernel(object):
 
                     if task is None:
                         continue
-                    if tm != getattr(task, sleep_type):
-                        continue
-
-                    setattr(task, sleep_type, None)
 
                     if sleep_type == 'sleep':
+                        if tm != task.sleep:
+                            continue
+                        task.sleep = None
                         task._trap_result = current_time
                         reschedule_task(task)
+                        continue
+
+                    # A timeout layer expired.  Verify the layer is still on
+                    # the task's timeout stack with the same deadline.
+                    layer_id = sleep_type[1] if isinstance(sleep_type, tuple) else None
+                    stack_entry = (layer_id, tm)
+                    if stack_entry not in task._timeout_stack:
+                        continue
+                    # The scheduled event has been consumed; the layer can be
+                    # rearmed the next time the task suspends.
+                    task._timeout_armed.discard(layer_id)
+                    task._timeout_expired_layers.add(layer_id)
 
                     # If cancellation is allowed and the task is blocked, reschedule it
-                    elif task.allow_cancel and task.cancel_func:
+                    if task.allow_cancel and task.cancel_func:
                         task.cancel_func()
                         task._trap_result = TaskTimeout(current_time)
                         reschedule_task(task)
@@ -747,6 +853,10 @@ class Kernel(object):
                             active.state = 'TERMINATED'
                             del tasks[active.id]
                             active.timeout = None
+                            active._timeout_stack.clear()
+                            active._timeout_armed.clear()
+                            active._timeout_ever_armed.clear()
+                            active._timeout_expired_layers.clear()
                             # Normal termination (set the result)
                             if isinstance(e, StopIteration):
                                 active.result = e.value

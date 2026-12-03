@@ -113,12 +113,12 @@ async def _get_current():
     '''
     return await _kernel_trap('trap_get_current')
 
-async def _set_timeout(clock):
+async def _set_timeout(clock, layer_id=None):
     '''
     Set a timeout for the current task that occurs at the specified clock value.
     Setting a clock of None clears any previous timeout.
     '''
-    return await _kernel_trap('trap_set_timeout', clock)
+    return await _kernel_trap('trap_set_timeout', clock, layer_id)
 
 async def _unset_timeout(previous):
     '''
